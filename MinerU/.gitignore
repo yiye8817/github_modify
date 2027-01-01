@@ -1,0 +1,11 @@
+# 这里只发布脚本和经核对的增量。私有安装包、配置、凭据与工作区不进入 Git。
+*
+!.gitignore
+!README.md
+!base-revision
+!clone-api.sh
+!install-api.sh
+!run-api.sh
+!update-api.sh
+!ocr-retry.patch
+!check-ocr.py

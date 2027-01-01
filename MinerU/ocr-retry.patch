@@ -1,0 +1,263 @@
+diff --git a/projects/converter_gui/ocr.py b/projects/converter_gui/ocr.py
+index 7a238bb70343c5718d0d693769581fcd205aa4e0..791136883f69fe49c583ab0be5398ce1bc2b81e2 100644
+--- a/projects/converter_gui/ocr.py
++++ b/projects/converter_gui/ocr.py
+@@ -28,8 +28,8 @@ class ConversionError(Exception):
+     """可直接呈现给用户的错误，禁止包含原始 HTTP 异常及响应。"""
+
+
+-class _TransientOcrError(ConversionError):
+-    """请求中断或网关暂不可用，允许在同一页进行有限重试。"""
++class TransientOcrError(ConversionError):
++    """网络中断、网关暂不可用或短时限流，允许在同一页进行有限重试。"""
+
+
+ @dataclass(frozen=True)
+@@ -76,7 +76,7 @@ def _request(method: str, url: str, label: str, *, timeout: tuple[int, int] = (6
+     try:
+         response = requests.request(method, url, timeout=timeout, allow_redirects=False, **kwargs)
+         if response.status_code in (408, 429, 502, 503, 504):
+-            raise _TransientOcrError(f"{label}失败（HTTP {response.status_code}），请稍后重试。")
++            raise TransientOcrError(f"{label}失败（HTTP {response.status_code}），请稍后重试。")
+         if response.status_code != 200:
+             raise ConversionError(f"{label}失败（HTTP {response.status_code}），请检查服务与鉴权。")
+         data = response.json()
+@@ -86,7 +86,7 @@ def _request(method: str, url: str, label: str, *, timeout: tuple[int, int] = (6
+         requests.exceptions.ChunkedEncodingError,
+         requests.exceptions.JSONDecodeError,
+     ):
+-        raise _TransientOcrError(f"{label}失败，请检查网络或稍后重试。") from None
++        raise TransientOcrError(f"{label}失败，请检查网络或稍后重试。") from None
+     except (requests.RequestException, ValueError):
+         raise ConversionError(f"{label}失败，请检查网络、服务地址和响应格式。") from None
+     if not isinstance(data, dict):
+@@ -231,6 +231,14 @@ class Recognizer:
+         words = data.get("words_result")
+         if "error_code" in data or not isinstance(words, list):
+             code = data.get("error_code")
++            if code in (18, "18"):
++                raise TransientOcrError("百度 OCR 每秒请求数超限（错误码 18）。")
++            if code in (2, 4):
++                raise TransientOcrError(f"百度 OCR 服务暂不可用（错误码 {code}）。")
++            if code == 17:
++                raise ConversionError("百度 OCR 当日请求额度已用完（错误码 17），请检查可用额度。")
++            if code == 6:
++                raise ConversionError("百度 OCR 未开通所需接口权限（错误码 6）。")
+             detail = f"（错误码 {code}）" if isinstance(code, int) else ""
+             raise ConversionError(f"百度 OCR 识别失败{detail}，请检查权限、额度和图片大小。")
+         if any(not isinstance(w, dict) or not isinstance(w.get("words"), str) for w in words):
+@@ -252,7 +260,7 @@ class Recognizer:
+                 except ConversionError as exc:
+                     if url != self.urls[-1]:
+                         continue
+-                    if not isinstance(exc, _TransientOcrError) or attempt + 1 == attempts:
++                    if not isinstance(exc, TransientOcrError) or attempt + 1 == attempts:
+                         raise
+                     time.sleep(2**attempt)
+         raise ConversionError("自研 OCR 地址不可用。")
+diff --git a/projects/converter_gui/ocr_fallback.py b/projects/converter_gui/ocr_fallback.py
+index 2968e3c76e5407465ad70b554145bf4d8a2d3773..ca1c4db8e6f6474b501170bcb54176757c81c147 100644
+--- a/projects/converter_gui/ocr_fallback.py
++++ b/projects/converter_gui/ocr_fallback.py
+@@ -2,6 +2,7 @@
+
+ from __future__ import annotations
+
++import logging
+ import time
+ from collections.abc import Callable
+ from concurrent.futures import Future, ThreadPoolExecutor
+@@ -10,10 +11,13 @@ from typing import Any
+
+ from PIL import Image, ImageDraw, ImageFont
+
+-from .ocr import BAIDU, ConversionError, Profile, Recognizer
++from .ocr import BAIDU, ConversionError, Profile, Recognizer, TransientOcrError
+
+ _PROBE_INTERVAL = 5
+ _PROBE_TIMEOUT = (2, 5)
++# 百度免费档每秒两次。按请求发起时间留出余量，慢页不额外等待。
++_BAIDU_INTERVAL = 0.55
++_BAIDU_BACKOFF = (1, 2, 4)
+
+
+ def _probe(profile: Profile, positioned: bool) -> Recognizer | None:
+@@ -42,6 +46,7 @@ class PageRecognizer:
+         self.positioned = positioned
+         self.client: Recognizer | None = None
+         self.baidu: Recognizer | None = None
++        self.next_baidu = 0.0
+         self.probe: Future[Recognizer | None] | None = None
+         self.next_probe = 0.0
+         self.failure = ""
+@@ -69,6 +74,45 @@ class PageRecognizer:
+             pool.shutdown(wait=False)
+         self.next_probe = time.monotonic() + _PROBE_INTERVAL
+
++    def _baidu_page(self, profile: Profile, image: bytes, number: int) -> dict[str, Any]:
++        """限速与重试仅作用于当前页。补页期间自研恢复时优先使用已探测成功的客户端。"""
++        from mineru.utils.async_utils import sync_stop_event
++
++        stop = sync_stop_event()
++        attempt = 0
++        while True:
++            if stop.is_set():
++                raise InterruptedError("OCR task canceled")
++            try:
++                if self.baidu is None:
++                    self.baidu = Recognizer(profile)
++                delay = self.next_baidu - time.monotonic()
++                if delay > 0 and stop.wait(delay):
++                    raise InterruptedError("OCR task canceled")
++                self.next_baidu = time.monotonic() + _BAIDU_INTERVAL
++                return self.baidu.baidu_page(image, positioned=self.positioned)
++            except ConversionError as exc:
++                retry = isinstance(exc, TransientOcrError) and attempt < len(_BAIDU_BACKOFF)
++                if retry:
++                    delay = _BAIDU_BACKOFF[attempt]
++                    attempt += 1
++                    message = f"第 {number} 张页图。{exc}{delay} 秒后重试（{attempt}/{len(_BAIDU_BACKOFF)}）"
++                    self.status(message)
++                    logging.getLogger(__name__).warning("%s", message)
++                    if stop.wait(delay):
++                        raise InterruptedError("OCR task canceled") from None
++                if self._check_recovery(wait=not retry):
++                    if stop.is_set():
++                        raise InterruptedError("OCR task canceled") from None
++                    assert self.client is not None
++                    return self.client.paddle_page(image, positioned=self.positioned, attempts=1)
++                if not retry:
++                    prefix = f"{self.failure} 百度补识别也未成功。" if self.failure else ""
++                    retries = f"已重试 {attempt} 次。" if attempt else ""
++                    raise ConversionError(f"第 {number} 张页图。{prefix}{exc}{retries}") from None
++                if self.probe is not None:
++                    self._start_probe()
++
+     def page(self, image: bytes, number: int) -> dict[str, Any]:
+         """优先自研主备，地址查询、识别或行框校验失败时由已配置的百度接口补当前页。"""
+         from mineru.utils.async_utils import sync_stop_event
+@@ -77,9 +121,7 @@ class PageRecognizer:
+         if stop.is_set():
+             raise InterruptedError("OCR task canceled")
+         if self.primary.endpoint == BAIDU:
+-            if self.baidu is None:
+-                self.baidu = Recognizer(self.primary)
+-            return self.baidu.baidu_page(image, positioned=self.positioned)
++            return self._baidu_page(self.primary, image, number)
+
+         if self.probe is None or self._check_recovery():
+             try:
+@@ -96,14 +138,4 @@ class PageRecognizer:
+         assert self.fallback is not None
+         self.status(f"第 {number} 张页图使用百度 OCR 补识别，正在检测自研 OCR 恢复情况")
+         self._start_probe()
+-        try:
+-            if self.baidu is None:
+-                self.baidu = Recognizer(self.fallback)
+-            return self.baidu.baidu_page(image, positioned=self.positioned)
+-        except ConversionError as exc:
+-            if not self._check_recovery(wait=True):
+-                raise ConversionError(f"{self.failure} 百度补识别也未成功。{exc}") from None
+-            if stop.is_set():
+-                raise InterruptedError("OCR task canceled")
+-            assert self.client is not None
+-            return self.client.paddle_page(image, positioned=self.positioned, attempts=1)
++        return self._baidu_page(self.fallback, image, number)
+diff --git a/projects/converter_gui/test_ocr_fallback.py b/projects/converter_gui/test_ocr_fallback.py
+index ce89808b6ee3e42343d68b2ae7539a0a351b1421..b5775436323834eda3550458b30a8854a3f0e789 100644
+--- a/projects/converter_gui/test_ocr_fallback.py
++++ b/projects/converter_gui/test_ocr_fallback.py
+@@ -120,6 +120,93 @@ def test_blank_page_and_working_secondary_never_trigger_baidu() -> None:
+     assert [c.args[1].split("/")[2] for c in http.call_args_list] == ["notes.test", "main.test", "main.test", "second.test"]
+
+
++def test_baidu_paces_pages_and_retries_only_limited_page(caplog: pytest.LogCaptureFixture) -> None:
++    """模拟地址查询中断后百度连续补页，业务错误 18 即使 HTTP 200 也需要重试。"""
++    clock = [100.0]
++    stop = Event()
++    delays = []
++    uploads = []
++    client = PageRecognizer(_PRIMARY, _BACKUP, Mock(), positioned=True)
++
++    def wait(delay: float) -> bool:
++        delays.append(delay)
++        clock[0] += delay
++        return False
++
++    def request(method: str, url: str, **kw: object) -> Mock:
++        if method == "GET":
++            raise requests.ConnectionError("private-url")
++        if url == OAUTH:
++            return reply({"access_token": "temporary"})
++        assert url == BAIDU_LOCATION
++        uploads.append(base64.b64decode(kw["data"]["image"]))
++        if len(uploads) == 2:
++            return reply({"error_code": 18, "error_msg": "private-error"})
++        return reply({"words_result": [{"words": "补页", "location": _LOCATION}]})
++
++    with (
++        patch.object(ocr_fallback, "time") as timer,
++        patch.object(ocr_fallback, "_probe", return_value=None),
++        patch("mineru.utils.async_utils.sync_stop_event", return_value=stop),
++        patch.object(stop, "wait", side_effect=wait),
++        patch("requests.request", side_effect=request),
++    ):
++        timer.monotonic.side_effect = lambda: clock[0]
++        assert client.page(b"first", 1)["engine"] == "baidu"
++        assert client.page(b"second", 2)["text"] == "补页"
++    assert uploads == [b"first", b"second", b"second"]
++    assert delays == pytest.approx([0.55, 1])
++    assert "错误码 18" in caplog.text and "第 2 张页图" in caplog.text
++    assert all(s not in caplog.text for s in ("private", "temporary"))
++
++
++@pytest.mark.parametrize("code,attempts", [(18, 4), (17, 1), (6, 1)])
++def test_baidu_retries_are_bounded_and_only_for_transient_errors(code: int, attempts: int) -> None:
++    client = PageRecognizer(_BACKUP, None, Mock(), positioned=False)
++    stop = Event()
++    responses = [reply({"access_token": "temporary"})] + [reply({"error_code": code})] * attempts
++    with (
++        patch("mineru.utils.async_utils.sync_stop_event", return_value=stop),
++        patch.object(ocr_fallback, "_BAIDU_INTERVAL", 0),
++        patch.object(stop, "wait", return_value=False) as wait,
++        patch("requests.request", side_effect=responses) as http,
++        pytest.raises(ConversionError, match=f"第 7 张页图.*错误码 {code}"),
++    ):
++        client.page(b"limited", 7)
++    assert http.call_count == 1 + attempts
++    assert [c.args[0] for c in wait.call_args_list] == ([1, 2, 4] if code == 18 else [])
++
++
++def test_cancel_during_baidu_backoff_stops_uploads() -> None:
++    stop = Event()
++    client = PageRecognizer(_BACKUP, None, Mock(), positioned=False)
++    with (
++        patch("mineru.utils.async_utils.sync_stop_event", return_value=stop),
++        patch.object(stop, "wait", return_value=True),
++        patch("requests.request", side_effect=[reply({"access_token": "temporary"}), reply({}, 429)]) as http,
++        pytest.raises(InterruptedError),
++    ):
++        client.page(b"cancel", 1)
++    assert http.call_count == 2
++
++
++def test_paddle_recovers_during_baidu_backoff() -> None:
++    stop = Event()
++    client = PageRecognizer(_PRIMARY, _BACKUP, Mock(), positioned=True)
++    restored = Mock()
++    restored.paddle_page.return_value = {"engine": "paddle", "text": "已恢复"}
++    replies = [reply({}, 503), reply({"access_token": "temporary"}), reply({"error_code": 18})]
++    with (
++        patch("requests.request", side_effect=replies) as http,
++        patch.object(ocr_fallback, "_probe", return_value=restored),
++        patch("mineru.utils.async_utils.sync_stop_event", return_value=stop),
++        patch.object(stop, "wait", side_effect=lambda _: client.probe.result(timeout=3) is None),
++    ):
++        assert client.page(b"current", 1)["text"] == "已恢复"
++    restored.paddle_page.assert_called_once_with(b"current", positioned=True, attempts=1)
++    assert http.call_count == 3
++
++
+ def test_retry_probe_after_cooldown_and_save_page_if_baidu_fails() -> None:
+     client = PageRecognizer(_PRIMARY, _BACKUP, Mock(), positioned=False)
+     restored = Mock()
