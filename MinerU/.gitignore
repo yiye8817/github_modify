@@ -9,3 +9,4 @@
 !update-api.sh
 !ocr-retry.patch
 !check-ocr.py
+!local-vision.patch

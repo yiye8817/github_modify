@@ -1,0 +1,566 @@
+diff --git a/scripts/package_converter_api.py b/scripts/package_converter_api.py
+index 7faf0b5..444c381 100644
+--- a/scripts/package_converter_api.py
++++ b/scripts/package_converter_api.py
+@@ -83,5 +83,6 @@ def _runtime(root: Path) -> None:
+     _dependencies(site)
+     shutil.copytree(ROOT / "mineru", site / "mineru", ignore=SKIP)
+-    for module in ("__init__", "api", "convert", "mimo", "ocr", "ocr_fallback", "package_config", "runtime", "standard"):
++    modules = ("__init__", "api", "convert", "mimo", "ocr", "ocr_fallback", "package_config", "runtime", "standard", "vision")
++    for module in modules:
+         _copy(PACKAGE / f"{module}.py", site / "projects/converter_gui" / f"{module}.py")
+
+diff --git a/projects/converter_gui/api.py b/projects/converter_gui/api.py
+index b197f74..d1464ce 100644
+--- a/projects/converter_gui/api.py
++++ b/projects/converter_gui/api.py
+@@ -12,9 +12,9 @@ from fastapi import FastAPI, Request, Response
+
+ from .convert import DEFAULT_CONFIG
+-from .mimo import MiMoVision
+ from .ocr import ConversionError, load_profiles
+ from .package_config import ApiConfig, read_config
+ from .runtime import KEY_FILE, LOCAL_CONFIG, allowed_client, configure
+ from .standard import PaddleText
++from .vision import LocalFirstVision
+
+ if TYPE_CHECKING:
+@@ -45,5 +45,5 @@ def build_app(config: ApiConfig | None = None) -> FastAPI:
+         api_key=api_key(config.key_file) if config else api_key(),
+         concurrency=1,
+-        vlm_config=VlmConfig(),
++        vlm_config=VlmConfig(engine="llama-cpp"),
+         preload_models=False,
+         retention_seconds=3600,
+@@ -53,5 +53,5 @@ def build_app(config: ApiConfig | None = None) -> FastAPI:
+         "Standard 的 auto / ocr 模式将选中页面的图片发送到自研 Paddle OCR。"
+         "如已配置百度 OCR，自研主备均失败时将使用百度标准含位置版补页，自研恢复后自动切回。"
+-        "公式、表格、插图及未匹配文字裁片通过 HTTPS 发送到小米 mimo-v2.6-flash。"
++        "公式、表格、插图及未匹配文字优先使用本地 VLM，失败区域才使用已配置的小米 MiMo 补识别。"
+         "Basic 和 Flash 仅本机处理。\n\n" + app.description
+     )
+@@ -71,8 +71,8 @@ def build_app(config: ApiConfig | None = None) -> FastAPI:
+             if provider is None:
+                 profiles = config.profiles if config else load_profiles(DEFAULT_CONFIG)
+-                if not {"paddle", "mimo"} <= profiles.keys():
+-                    raise ValueError("Standard 需要配置自研 OCR 与小米 MiMo V2.6 Flash")
++                if "paddle" not in profiles:
++                    raise ValueError("Standard 需要配置自研 OCR")
+                 provider = PaddleText(profiles["paddle"], fallback=profiles.get("baidu"))
+-                vision = MiMoVision(profiles["mimo"])
++                vision = LocalFirstVision(profiles.get("mimo"))
+             provider(image, blocks)
+             page = provider.pages[-1]
+@@ -82,7 +82,7 @@ def build_app(config: ApiConfig | None = None) -> FastAPI:
+             """与正文识别使用相同配置快照，仅记录耗时和数量。"""
+             if vision is None:
+-                raise ValueError("未初始化小米视觉识别")
++                raise ValueError("未初始化 Standard 视觉识别")
+             result = vision(images, blocks, image_analysis)
+-            print("MiMo vision", vision.batches[-1], flush=True)
++            print("Standard vision", vision.batches[-1], flush=True)
+             return result
+
+diff --git a/projects/converter_gui/client.py b/projects/converter_gui/client.py
+index 9d29c17..2096231 100644
+--- a/projects/converter_gui/client.py
++++ b/projects/converter_gui/client.py
+@@ -31,5 +31,9 @@ def main() -> None:
+         cli.error("请先设置 MINERU_API_KEY。")
+     if args.tier == "standard":
+-        print("Standard 优先使用自研 OCR，故障时由已配置的百度 OCR 补页。视觉裁片发送到小米 MiMo V2.6 Flash。", flush=True)
++        print(
++            "Standard 优先使用自研 OCR，故障时由已配置的百度 OCR 补页。"
++            "视觉识别优先本地 VLM，失败时由已配置的 MiMo 补识别。",
++            flush=True,
++        )
+     started = time.perf_counter()
+     durations = []
+diff --git a/projects/converter_gui/convert.py b/projects/converter_gui/convert.py
+index 3cd7bb0..a3a533f 100644
+--- a/projects/converter_gui/convert.py
++++ b/projects/converter_gui/convert.py
+@@ -25,6 +25,6 @@ SAMPLE = ROOT / "demo/pdfs/demo1.pdf"
+ EXTENSIONS = {".pdf", ".jpg", ".jpeg", ".png", ".webp", ".bmp"}
+ ENGINES = {
+-    "standard": "Standard · 自研 OCR + 小米 MiMo",
+-    "standard_local": "Standard · 自研 OCR + 本地视觉",
++    "standard": "Standard · 自研 OCR + 本地视觉优先",
++    "standard_local": "Standard · 自研 OCR + 仅本地视觉",
+     "basic": "MinerU Basic · 本地",
+     "flash": "MinerU Flash · 本地",
+@@ -143,5 +143,5 @@ def convert(
+         if task.engine in ("standard", "standard_local", "basic", "flash"):
+             from mineru.backend.analysis.pdf.standard_ocr import standard_ocr
+-            from .mimo import MiMoVision
++            from .vision import LocalFirstVision
+             from .standard import PaddleText
+
+@@ -152,7 +152,5 @@ def convert(
+                 ocr_pages = paddle.pages
+                 if task.engine == "standard":
+-                    if task.vision_profile is None:
+-                        raise ConversionError("Standard 需要配置小米 MiMo V2.6 Flash。")
+-                    vision = MiMoVision(task.vision_profile, status, on_tokens)
++                    vision = LocalFirstVision(task.vision_profile, status, on_tokens)
+
+             status("正在加载 MinerU 本地模型")
+diff --git a/projects/converter_gui/gui.py b/projects/converter_gui/gui.py
+index d781dd4..bac71b6 100644
+--- a/projects/converter_gui/gui.py
++++ b/projects/converter_gui/gui.py
+@@ -312,5 +312,5 @@ class Window(QWidget):
+             "",
+             "Standard 优先使用自研 OCR，故障时用已配置的百度 OCR 补页。",
+-            "视觉裁片发送到小米 MiMo V2.6 Flash。",
++            "本地 VLM 优先，失败区域才交给已配置的小米 MiMo 补识别。",
+             "请仅在可信局域网内通过 HTTP 调用。",
+         ]
+@@ -518,5 +518,5 @@ class Window(QWidget):
+         self.hint.setText(
+             {
+-                "standard": "自研 OCR 优先，故障时由百度补页。小米 MiMo 在线识别表格、公式和插图。",
++                "standard": "自研 OCR 优先，故障时由百度补页。视觉识别优先使用本地 VLM，失败时用已配置的 MiMo 补识别。",
+                 "standard_local": "自研 OCR 优先，故障时由百度补页。本地视觉模型处理表格与公式。",
+                 "basic": "保留版式、表格和公式，文件仅在本机处理。",
+@@ -572,6 +572,4 @@ class Window(QWidget):
+                 if engine == "standard":
+                     vision_profile = profiles.get("mimo")
+-                    if not vision_profile:
+-                        raise ConversionError("接口文档缺少 MIMO_API_KEY 或小米 mimo-v2.6-flash 接口配置。")
+             except ConversionError as exc:
+                 QMessageBox.warning(self, "配置错误", str(exc))
+@@ -589,6 +587,6 @@ class Window(QWidget):
+                 else:
+                     warning += "\n未配置百度 OCR，自研主备均失败时将报告错误。"
+-                if engine == "standard":
+-                    warning += "\n表格、公式、插图和未匹配文字裁片将发送至小米 MiMo V2.6 Flash，可能消耗接口额度。"
++                if vision_profile:
++                    warning += "\n优先使用本地 VLM。加载或推理失败、结果不完整时，相关区域裁片会发送至小米 MiMo，可能消耗额度。"
+                 if profile.endpoint.startswith("http://"):
+                     warning += "\n动态地址查询通过 HTTP 明文传递令牌。"
+diff --git a/projects/converter_gui/mimo.py b/projects/converter_gui/mimo.py
+index 4588feb..ce9455f 100644
+--- a/projects/converter_gui/mimo.py
++++ b/projects/converter_gui/mimo.py
+@@ -8,5 +8,5 @@ import time
+ from collections import Counter
+ from collections.abc import Callable
+-from concurrent.futures import ThreadPoolExecutor
++from email.utils import parsedate_to_datetime
+ from threading import Event, Lock
+ from typing import Any
+@@ -17,4 +17,48 @@ from PIL.Image import Image
+ from .ocr import MIMO_ENDPOINT, MIMO_MODEL, ConversionError, Profile
+
++
++class _RequestGate:
++    """同一进程串行调用在线视觉模型，所有窗口共享限流冷却时间。"""
++
++    def __init__(self) -> None:
++        self.lock = Lock()
++        self.next_request = 0.0
++
++    def post(self, profile: Profile, payload: dict, stop: Event, attempt: int) -> requests.Response:
++        """遵守服务端的 Retry-After，取消任务时不再发送后续裁片。"""
++        while not self.lock.acquire(timeout=0.2):
++            if stop.is_set():
++                raise InterruptedError("MiMo task canceled")
++        try:
++            wait = self.next_request - time.monotonic()
++            if wait > 120:
++                raise ConversionError("小米 MiMo 限流等待超过 120 秒，请稍后重试。")
++            if stop.is_set() or (wait > 0 and stop.wait(wait)):
++                raise InterruptedError("MiMo task canceled")
++            self.next_request = time.monotonic() + 1
++            try:
++                response = requests.post(
++                    MIMO_ENDPOINT, headers={"api-key": profile.key}, json=payload, timeout=(8, 120), allow_redirects=False
++                )
++            except requests.RequestException:
++                raise ConversionError("小米 MiMo 网络请求失败，请检查网络或稍后重试。") from None
++            if response.status_code in _RETRYABLE:
++                delay = 2 ** (attempt + 1)
++                value = response.headers.get("Retry-After")
++                if isinstance(value, str):
++                    try:
++                        seconds = float(value) if value.isdecimal() else parsedate_to_datetime(value).timestamp() - time.time()
++                        delay = max(delay, seconds)
++                    except (ValueError, TypeError, OverflowError):
++                        pass
++                self.next_request = time.monotonic() + delay
++            return response
++        finally:
++            self.lock.release()
++
++
++_RETRYABLE = (429, 502, 503, 504)
++_GATE = _RequestGate()
++
+ _PROMPTS = {
+     "table": (
+@@ -98,16 +142,10 @@ def _recognize(
+         "stream": False,
+     }
+-    for attempt in range(3):
+-        if stop.is_set():
+-            raise InterruptedError("MiMo task canceled")
+-        try:
+-            response = requests.post(
+-                MIMO_ENDPOINT, headers={"api-key": profile.key}, json=payload, timeout=(8, 120), allow_redirects=False
+-            )
+-        except requests.RequestException:
+-            raise ConversionError("小米 MiMo 网络请求失败，请检查网络或稍后重试。") from None
+-        if response.status_code in (429, 502, 503, 504) and attempt < 2:
+-            stop.wait(2**attempt)
++    for attempt in range(4):
++        response = _GATE.post(profile, payload, stop, attempt)
++        if response.status_code in _RETRYABLE and attempt < 3:
+             continue
++        if response.status_code == 429:
++            raise ConversionError("小米 MiMo 限流（HTTP 429），当前区域重试 3 次后仍失败。")
+         if response.status_code != 200:
+             raise ConversionError(f"小米 MiMo 请求失败（HTTP {response.status_code}），请检查密钥与额度。")
+@@ -131,5 +169,5 @@ def _recognize(
+
+ class MiMoVision:
+-    """处理一个文档窗口内未由 Paddle 填充的块，限制在三个并发请求以内。"""
++    """只识别传入的待补区域，逐个请求以避免限流后其他区域继续上传。"""
+
+     def __init__(
+@@ -190,13 +228,7 @@ class MiMoVision:
+         if jobs:
+             self.status(f"小米 MiMo V2.6 Flash 正在识别 {len(jobs)} 个视觉区域")
+-            with ThreadPoolExecutor(max_workers=3) as pool:
+-                futures = [pool.submit(_recognize, self.profile, crop, block.type, stop, self._record) for block, crop in jobs]
+-                try:
+-                    for (block, _), future in zip(jobs, futures, strict=True):
+-                        block.content, used = future.result()
+-                        tokens = tokens + used if tokens is not None and used is not None else None
+-                finally:
+-                    for future in futures:
+-                        future.cancel()
++            for block, crop in jobs:
++                block.content, used = _recognize(self.profile, crop, block.type, stop, self._record)
++                tokens = tokens + used if tokens is not None and used is not None else None
+         result = [helper.post_process(page) for page in pages]
+         self.batches.append(
+diff --git a/projects/converter_gui/package_config.py b/projects/converter_gui/package_config.py
+index 1964010..c648368 100644
+--- a/projects/converter_gui/package_config.py
++++ b/projects/converter_gui/package_config.py
+@@ -52,5 +52,5 @@ def read_config(path: Path) -> ApiConfig:
+             raise ValueError
+         ipaddress.IPv4Address(host)
+-        paddle, baidu, mimo = config["paddle"], config["baidu"], config["mimo"]
++        paddle, baidu, mimo = config["paddle"], config["baidu"], config.get("mimo")
+         address = urlsplit(paddle["discovery_url"])
+         if address.scheme not in ("http", "https") or not address.hostname or address.username is not None:
+@@ -61,7 +61,9 @@ def read_config(path: Path) -> ApiConfig:
+             BAIDU,
+             BAIDU_LOCATION,
+-        ) or (mimo["endpoint"], mimo["model"]) != (MIMO_ENDPOINT, MIMO_MODEL):
++        ) or (mimo is not None and (mimo["endpoint"], mimo["model"]) != (MIMO_ENDPOINT, MIMO_MODEL)):
+             raise ConversionError("接口地址或模型与当前版本不匹配，请检查 config/api.json。")
+-        secrets = (paddle["token"], baidu["api_key"], baidu["secret_key"], mimo["api_key"])
++        secrets = [paddle["token"], baidu["api_key"], baidu["secret_key"]]
++        if mimo is not None:
++            secrets.append(mimo["api_key"])
+         if not all(isinstance(value, str) and value.isascii() and value.isprintable() and value.strip() for value in secrets):
+             raise ValueError
+@@ -69,6 +71,7 @@ def read_config(path: Path) -> ApiConfig:
+             "paddle": Profile(paddle["discovery_url"], paddle["token"]),
+             "baidu": Profile(baidu["text_url"], baidu["api_key"], baidu["secret_key"]),
+-            "mimo": Profile(mimo["endpoint"], mimo["api_key"]),
+         }
++        if mimo is not None:
++            profiles["mimo"] = Profile(mimo["endpoint"], mimo["api_key"])
+     except (OSError, ValueError, TypeError, KeyError, AttributeError):
+         raise ConversionError("无法加载 config/api.json，请检查监听地址、端口及接口凭据。") from None
+diff --git a/projects/converter_gui/test_vision.py b/projects/converter_gui/test_vision.py
+new file mode 100644
+index 0000000..f5c1c8a
+--- /dev/null
++++ b/projects/converter_gui/test_vision.py
+@@ -0,0 +1,158 @@
++"""Standard 本地优先、按区域补识别及在线限流。所有模型和网络请求均模拟。"""
++
++from __future__ import annotations
++
++from concurrent.futures import CancelledError
++from threading import Event
++from unittest.mock import Mock, patch
++
++import pytest
++from PIL import Image
++
++from . import mimo
++from .ocr import MIMO_ENDPOINT, MIMO_MODEL, ConversionError, Profile
++from .vision import LocalFirstVision
++
++
++@pytest.fixture(autouse=True)
++def clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
++    """用虚拟时钟验证请求节奏，不与其他测试共享冷却时间。"""
++    times = [100.0]
++    timer = Mock()
++    timer.monotonic.side_effect = lambda: times[0]
++    timer.perf_counter.side_effect = lambda: times[0]
++    timer.time.return_value = 0
++    monkeypatch.setattr(mimo, "time", timer)
++    monkeypatch.setattr(mimo, "_GATE", mimo._RequestGate())
++    stop = Event()
++
++    def wait(delta: float) -> bool:
++        times[0] += delta
++        return False
++
++    monkeypatch.setattr(stop, "wait", wait)
++    monkeypatch.setattr("mineru.utils.async_utils.sync_stop_event", lambda: stop)
++    return times
++
++
++def _online() -> Mock:
++    return Mock(
++        status_code=200,
++        json=Mock(
++            return_value={
++                "model": MIMO_MODEL,
++                "choices": [{"finish_reason": "stop", "message": {"content": "x=7"}}],
++                "usage": {"total_tokens": 23},
++            }
++        ),
++    )
++
++
++@pytest.fixture
++def local() -> Mock:
++    with patch("mineru.model.vlm.client.get_vlm_predictor") as factory:
++        factory.return_value = (Mock(), "llama-cpp-engine")
++        yield factory
++
++
++@pytest.fixture
++def engine() -> LocalFirstVision:
++    return LocalFirstVision(Profile(MIMO_ENDPOINT, "test-key"))
++
++
++def _block(order: int = 1, content: str | None = None) -> dict:
++    return {"type": "equation", "bbox": [0, 0, 0.5, 0.5], "angle": 0, "order": order, "content": content}
++
++
++def _page() -> Image.Image:
++    return Image.new("RGB", (360, 220), "white")
++
++
++def test_local_success_never_calls_online(engine: LocalFirstVision, local: Mock) -> None:
++    local.return_value[0].batch_extract_with_layout.return_value = [[_block(content="y=2")]]
++    with patch("requests.post") as post:
++        assert engine([_page()], [[]], True) == [[]]
++        local.assert_not_called()
++        assert engine([_page()], [[_block()]], True)[0][0]["content"] == "y=2"
++        post.assert_not_called()
++    assert local.call_args.args[0].engine == "llama-cpp"
++    assert not local.call_args.args[0].server_url
++    assert engine.total_tokens == 0 and engine.batches[-1]["online_regions"] == 0
++
++
++def test_only_empty_formula_is_repaired(engine: LocalFirstVision, local: Mock) -> None:
++    first = _block(1, "a=1")
++    empty = _block(2, "\\[  \\]")
++    image = {**_block(3), "type": "image"}
++    local.return_value[0].batch_extract_with_layout.return_value = [[first, empty, image]]
++    with patch("requests.post", return_value=_online()) as post:
++        output = engine([_page()], [[first, empty, image]], False)[0]
++    assert post.call_count == 1
++    assert [b["order"] for b in output] == [1, 2, 3]
++    assert output[0] == first and "x=7" in output[1]["content"] and output[2] == image
++    assert engine.total_tokens == 23 and engine.batches[-1]["online_regions"] == 1
++
++
++def test_page_failure_does_not_resend_or_disable_local(engine: LocalFirstVision, local: Mock) -> None:
++    predictor = local.return_value[0]
++    predictor.batch_extract_with_layout.side_effect = [
++        [[_block(1, "a")]],
++        RuntimeError("test-key"),
++        [[_block(3, "b")]],
++    ]
++    with patch("requests.post", return_value=_online()) as post:
++        output = engine([_page()] * 3, [[_block(i)] for i in range(1, 4)], True)
++    assert post.call_count == 1
++    assert [p[0]["order"] for p in output] == [1, 2, 3]
++    assert [p[0]["content"] for p in output] == ["a", "\\[\nx=7\n\\]", "b"]
++
++
++@pytest.mark.parametrize("exc", [InterruptedError(), CancelledError(), MemoryError()])
++def test_cancellation_never_uploads(engine: LocalFirstVision, local: Mock, exc: Exception) -> None:
++    local.side_effect = exc
++    with patch("requests.post") as post, pytest.raises(type(exc)):
++        engine([_page()], [[_block()]], True)
++    post.assert_not_called()
++
++
++def test_without_remote_profile(local: Mock) -> None:
++    engine = LocalFirstVision(None)
++    local.return_value[0].batch_extract_with_layout.return_value = [[_block(content="local")]]
++    with patch("requests.post") as post:
++        assert engine([_page()], [[_block()]], True)[0][0]["content"] == "local"
++        local.side_effect = FileNotFoundError("private file")
++        with pytest.raises(ConversionError, match="未配置在线"):
++            engine([_page()], [[_block()]], True)
++        post.assert_not_called()
++
++
++def test_retry_after_shared_across_windows(clock: list[float], engine: LocalFirstVision, local: Mock) -> None:
++    local.side_effect = FileNotFoundError()
++    limit = Mock(status_code=429, headers={"Retry-After": "7"})
++    with patch("requests.post", side_effect=[limit, _online(), _online()]) as post:
++        engine([_page()], [[_block()]], True)
++        assert clock[0] == 107
++        LocalFirstVision(Profile(MIMO_ENDPOINT, "test-key"))([_page()], [[_block()]], True)
++        assert clock[0] == 108
++    assert post.call_count == 3 and engine.total_tokens == 23
++
++
++def test_rate_limit_stops_later_uploads(clock: list[float], engine: LocalFirstVision, local: Mock) -> None:
++    local.side_effect = RuntimeError()
++    with patch("requests.post", return_value=Mock(status_code=429, headers={})) as post:
++        with pytest.raises(ConversionError, match="429"):
++            engine([_page()], [[_block(), _block(2)]], True)
++    assert post.call_count == 4 and clock[0] == 114
++
++
++def test_cancel_in_backoff(engine: LocalFirstVision, local: Mock) -> None:
++    stop = Event()
++    local.side_effect = RuntimeError()
++    with (
++        patch("mineru.utils.async_utils.sync_stop_event", return_value=stop),
++        patch.object(stop, "wait", return_value=True),
++        patch("requests.post", return_value=Mock(status_code=429, headers={})) as post,
++        pytest.raises(InterruptedError),
++    ):
++        engine([_page()], [[_block()]], True)
++    assert post.call_count == 1
+diff --git a/projects/converter_gui/vision.py b/projects/converter_gui/vision.py
+new file mode 100644
+index 0000000..9aa263a
+--- /dev/null
++++ b/projects/converter_gui/vision.py
+@@ -0,0 +1,117 @@
++"""Standard 先使用本机视觉模型，只为失败的区域调用已配置的在线服务。"""
++
++from __future__ import annotations
++
++import logging
++from collections.abc import Callable
++from concurrent.futures import CancelledError
++from time import monotonic
++from typing import Any
++
++from PIL.Image import Image
++
++from .mimo import MiMoVision
++from .ocr import ConversionError, Profile
++
++
++def _needs_repair(block: dict[str, Any]) -> bool:
++    """只复核明确要求转录的空块和缺少表格主体的结果，保留正常空图和容器。"""
++    kind = block.get("type")
++    content = block.get("content")
++    if kind not in {"table", "equation", "code", "text"}:
++        return False
++    if not isinstance(content, str) or not content.strip():
++        return True
++    if kind == "equation":
++        formula = content.strip().removeprefix(r"\[").removesuffix(r"\]").strip()
++        return formula in {"", "[Non-Text]"}
++    if kind == "table":
++        html = content.lower()
++        return "<table" not in html or "</table>" not in html or ("<td" not in html and "<th" not in html)
++    return False
++
++
++class LocalFirstVision:
++    """复用 MinerU 的本地推理锁与模型缓存，按页隔离故障，按窗口统计用量。"""
++
++    def __init__(
++        self,
++        profile: Profile | None,
++        status: Callable[[str], None] = lambda _: None,
++        on_tokens: Callable[[int | None], None] = lambda _: None,
++    ) -> None:
++        self.online = MiMoVision(profile, status, on_tokens) if profile else None
++        self.status = status
++        self.batches: list[dict[str, Any]] = []
++
++    @property
++    def total_tokens(self) -> int | None:
++        """只累计实际调用在线服务时返回的用量。"""
++        return self.online.total_tokens if self.online else 0
++
++    def __call__(
++        self, images: list[Image], blocks_list: list[list[dict[str, Any]]], image_analysis: bool
++    ) -> list[list[dict[str, Any]]]:
++        from mineru.config import VlmConfig
++        from mineru.model.vlm.client import get_vlm_predictor
++        from mineru.utils.async_utils import sync_stop_event
++
++        stop = sync_stop_event()
++        started = monotonic()
++        first_batch = len(self.online.batches) if self.online else 0
++        pages = []
++        predictor = None
++        for image, blocks in zip(images, blocks_list, strict=True):
++            if stop.is_set():
++                raise InterruptedError("VLM task canceled")
++            if not blocks:
++                pages.append([])
++                continue
++            try:
++                if predictor is None:
++                    self.status("正在使用本地 VLM 识别视觉区域")
++                    predictor, _ = get_vlm_predictor(VlmConfig(engine="llama-cpp"))
++                result = predictor.batch_extract_with_layout(
++                    images=[image], blocks_list=[[dict(block) for block in blocks]], image_analysis=image_analysis
++                )
++                if not result or len(result) != 1 or not result[0]:
++                    raise ValueError("本地 VLM 未返回当前页的结果")
++                page = list(result[0])
++                if not all(isinstance(item, dict) and "type" in item and "bbox" in item for item in page):
++                    raise ValueError("本地 VLM 返回的版面块无效")
++            except (InterruptedError, CancelledError, MemoryError):
++                raise
++            except (ImportError, OSError, RuntimeError, ValueError) as exc:
++                if stop.is_set():
++                    raise InterruptedError("VLM task canceled") from None
++                if self.online is None:
++                    raise ConversionError("本地 VLM 载入或推理失败，且未配置在线视觉模型。") from None
++                logging.getLogger(__name__).warning(
++                    "本地 VLM 失败（%s），仅对当前页待识别区域使用在线模型。", type(exc).__name__
++                )
++                page = self.online([image], [blocks], image_analysis)[0]
++            else:
++                failed = [i for i, block in enumerate(page) if _needs_repair(block)]
++                if failed:
++                    if stop.is_set():
++                        raise InterruptedError("VLM task canceled")
++                    if self.online is None:
++                        raise ConversionError("本地 VLM 返回不完整，且未配置在线视觉模型。")
++                    repairs = self.online([image], [[page[i] for i in failed]], image_analysis)[0]
++                    for index, replacement in zip(failed, repairs, strict=True):
++                        page[index] = replacement
++            pages.append(page)
++        batches = self.online.batches[first_batch:] if self.online else []
++        tokens = [batch["total_tokens"] for batch in batches]
++        self.batches.append(
++            {
++                "model": "llama-cpp",
++                "online_model": batches[0]["model"] if batches else None,
++                "pages": len(pages),
++                "regions": sum(map(len, blocks_list)),
++                "online_regions": sum(batch["regions"] for batch in batches),
++                "total_tokens": None if None in tokens else sum(tokens),
++                "seconds": round(monotonic() - started, 4),
++            }
++        )
++        return pages

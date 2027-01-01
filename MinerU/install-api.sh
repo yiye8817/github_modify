@@ -5,15 +5,15 @@ umask 077
 cd "$(dirname "$0")"
 
 usage() {
-    echo '用法  ./install-api.sh [--with-gguf]'
-    echo '默认只准备 ONNX。Standard 的显式 txt 模式及桌面本地视觉另需 --with-gguf。'
+    echo '用法  ./install-api.sh [--with-gguf | --onnx-only]'
+    echo '默认准备 ONNX 和本地 VLM 需要的 GGUF。只使用 Basic 或 Flash 时可选 --onnx-only。'
     echo '模型下载源由 MINERU_MODEL_SOURCE 指定，默认 modelscope，也可选 huggingface。'
 }
 
 if [ "$#" -gt 1 ]; then usage >&2; exit 2; fi
 case "${1-}" in
-    '') tier=basic ;;
-    --with-gguf) tier=standard ;;
+    ''|--with-gguf) tier=standard ;;
+    --onnx-only) tier=basic ;;
     -h|--help) usage; exit 0 ;;
     *) usage >&2; exit 2 ;;
 esac
@@ -45,15 +45,15 @@ try:
         print("已校验 config/api.json 的结构。")
     else:
         profiles = load_profiles(DEFAULT_CONFIG) if DEFAULT_CONFIG.is_file() else {}
-        if {"paddle", "mimo"} <= profiles.keys():
+        if "paddle" in profiles:
             print("将沿用原有接口文档。")
         else:
-            print("未配置完整的在线接口，可使用 basic / flash。在线配置模板见 projects/converter_gui/api.example.json。")
+            print("未配置自研 OCR，可使用 basic / flash。配置模板见 projects/converter_gui/api.example.json。")
 except ConversionError as exc:
     sys.exit(str(exc))
 PY
 
-# 在线 Standard 由服务注入视觉回调，与 Basic 共用本地 ONNX 资源。
+# Standard 使用本地 GGUF，MiMo 只在本地视觉失败时按需调用。
 set -- --tier "$tier" --small-backend onnx --vlm-engine llama-cpp
 if ! .venv/bin/mineru-kit models verify "$@"; then
     if [ "${MINERU_MODEL_SOURCE:-}" = local ]; then
