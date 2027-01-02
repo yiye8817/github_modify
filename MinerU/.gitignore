@@ -10,3 +10,4 @@
 !ocr-retry.patch
 !check-ocr.py
 !local-vision.patch
+!device-split.patch

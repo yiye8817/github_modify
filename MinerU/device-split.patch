@@ -1,0 +1,807 @@
+diff --git a/projects/converter_gui/__main__.py b/projects/converter_gui/__main__.py
+index baa655e..a2907f0 100644
+--- a/projects/converter_gui/__main__.py
++++ b/projects/converter_gui/__main__.py
+@@ -2,7 +2,9 @@
+
+ if __name__ == "__main__":
+-    from .runtime import configure
++    from .package_config import Inference, read_config
++    from .runtime import LOCAL_CONFIG, configure
+
+-    configure()
++    inference = read_config(LOCAL_CONFIG).inference if LOCAL_CONFIG.is_file() else Inference()
++    configure(ocr_device=inference.ocr_device, vlm_device=inference.vlm_device)
+     from .gui import main
+
+diff --git a/projects/converter_gui/api.py b/projects/converter_gui/api.py
+index d1464ce..eb1cd55 100644
+--- a/projects/converter_gui/api.py
++++ b/projects/converter_gui/api.py
+@@ -1,3 +1,3 @@
+-"""在官方 MinerU V1 Tasks 服务中为 Standard 注入在线 OCR。"""
++"""为 Standard 分别配置 OCR 与视觉模型，并提供独立的本地 OCR 接口。"""
+
+ from __future__ import annotations
+@@ -5,15 +5,18 @@
+ import os
+ import secrets
++import shutil
++import tempfile
++import time
+ from collections.abc import Awaitable, Callable
+ from pathlib import Path
+-from typing import TYPE_CHECKING
++from typing import TYPE_CHECKING, Literal
+
+-from fastapi import FastAPI, Request, Response
++from fastapi import FastAPI, Form, HTTPException, Request, Response, UploadFile
+
+ from .convert import DEFAULT_CONFIG
+ from .ocr import ConversionError, load_profiles
+-from .package_config import ApiConfig, read_config
++from .package_config import ApiConfig, Inference, read_config
+ from .runtime import KEY_FILE, LOCAL_CONFIG, allowed_client, configure
+-from .standard import PaddleText
++from .standard import LocalText, PaddleText
+ from .vision import LocalFirstVision
+
+@@ -34,7 +37,55 @@
+
+
++def _register_ocr(app: FastAPI, default_device: str) -> None:
++    """为本地文字提取提供独立入口，沿用原 API 的鉴权和文档租约。"""
++
++    @app.post("/v1/ocr", tags=["OCR"], summary="纯本地 OCR，支持 PDF 和图片")
++    def extract_text(
++        request: Request,
++        file: UploadFile,
++        device: Literal["cpu", "gpu"] | None = Form(None),
++        page_range: str = Form(""),
++    ) -> dict:
++        """仅在所选设备检测和识别文字，返回页码、行框、置信度及耗时。不会调用 VLM 或在线 OCR。"""
++        from pypdfium2 import PdfiumError
++        from mineru.errors import InvalidRequestError
++        from mineru.model.runtime.ownership import runtime_document_scope, runtime_owner
++
++        from .convert import EXTENSIONS, Task, local_pages
++
++        suffix = Path(file.filename or "").suffix.lower()
++        if suffix not in EXTENSIONS or (page_range and suffix != ".pdf"):
++            raise HTTPException(400, "请选择 PDF 或图片，页码范围仅适用于 PDF。")
++        limit = request.app.state.max_url_bytes
++        if limit and (file.size or 0) > limit:
++            raise HTTPException(413, "文件超过服务大小限制。")
++        selected = device or default_device
++        started = time.perf_counter()
++        with tempfile.TemporaryDirectory(prefix="mineru-ocr-") as folder:
++            source = Path(folder) / ("source" + suffix)
++            with source.open("wb") as stream:
++                shutil.copyfileobj(file.file, stream)
++            token = runtime_owner.set(request.app.state.execution_store.runtime_owner)
++            try:
++                with runtime_document_scope():
++                    pages = list(local_pages(Task(source, Path(folder), "ocr_" + selected, page_range)))
++            except ConversionError as exc:
++                raise HTTPException(503, str(exc)) from None
++            except (OSError, ValueError, InvalidRequestError, PdfiumError):
++                raise HTTPException(400, "无法读取文件或页码范围无效。") from None
++            finally:
++                runtime_owner.reset(token)
++        return {
++            "device": selected,
++            "pages": pages,
++            "text": "\n\n".join(p["text"] for p in pages),
++            "seconds": round(time.perf_counter() - started, 4),
++        }
++
++
+ def build_app(config: ApiConfig | None = None) -> FastAPI:
+     """保留原生上传、排队、取消、结果下载及密钥校验协议。"""
+-    configure()
++    inference = config.inference if config else Inference()
++    configure(ocr_device=inference.ocr_device, vlm_device=inference.vlm_device)
+     from mineru.backend.analysis.pdf.standard_ocr import standard_ocr
+     from mineru.config import VlmConfig
+@@ -50,9 +101,10 @@
+         task_timeout_seconds=86400,
+     )
++    _register_ocr(app, inference.ocr_device)
++    source = f"本地 {inference.ocr_device.upper()} PP-OCRv6" if inference.ocr_backend == "local" else "远程自研 Paddle OCR"
+     app.description = (
+-        "Standard 的 auto / ocr 模式将选中页面的图片发送到自研 Paddle OCR。"
+-        "如已配置百度 OCR，自研主备均失败时将使用百度标准含位置版补页，自研恢复后自动切回。"
+-        "公式、表格、插图及未匹配文字优先使用本地 VLM，失败区域才使用已配置的小米 MiMo 补识别。"
+-        "Basic 和 Flash 仅本机处理。\n\n" + app.description
++        f"Standard 的 auto / ocr 使用{source}。配置百度 OCR 后可补识别异常页。"
++        f"本地 VLM 设备设置为 {inference.vlm_device}，配置在线模型后可补识别失败区域并按阈值分流大表格。"
++        "纯文字提取使用 POST /v1/ocr，全程本地执行。\n\n" + app.description
+     )
+
+@@ -71,11 +123,14 @@
+             if provider is None:
+                 profiles = config.profiles if config else load_profiles(DEFAULT_CONFIG)
+-                if "paddle" not in profiles:
+-                    raise ValueError("Standard 需要配置自研 OCR")
+-                provider = PaddleText(profiles["paddle"], fallback=profiles.get("baidu"))
+-                vision = LocalFirstVision(profiles.get("mimo"))
++                if inference.ocr_backend == "local":
++                    provider = LocalText(inference.ocr_device, profiles.get("baidu"), inference.baidu_min_confidence)
++                elif "paddle" in profiles:
++                    provider = PaddleText(profiles["paddle"], fallback=profiles.get("baidu"))
++                else:
++                    raise ValueError("Standard 需要配置自研 OCR 或本地 OCR")
++                vision = LocalFirstVision(profiles.get("mimo"), online_table_pixels=inference.online_table_pixels)
+             provider(image, blocks)
+             page = provider.pages[-1]
+-            print("Baidu OCR" if page["provider"] == "baidu" else "Paddle OCR", page, flush=True)
++            print("Standard OCR", page, flush=True)
+
+         def analyze(images: list[Image], blocks: list[list[dict]], image_analysis: bool) -> list[list[dict]]:
+diff --git a/projects/converter_gui/client.py b/projects/converter_gui/client.py
+index 2096231..455841a 100644
+--- a/projects/converter_gui/client.py
++++ b/projects/converter_gui/client.py
+@@ -23,4 +23,5 @@
+     cli.add_argument("--pages", default="", help="例如 1-3,5，留空为全部页面")
+     cli.add_argument("--tier", choices=["standard", "basic", "flash"], default="standard")
++    cli.add_argument("--ocr-only", choices=["cpu", "gpu"], help="仅提取文字，指定服务端 OCR 设备")
+     cli.add_argument("--output", type=Path, default=Path("output/api"))
+     args = cli.parse_args()
+@@ -30,10 +31,28 @@
+     if not key:
+         cli.error("请先设置 MINERU_API_KEY。")
++    if args.ocr_only:
++        import requests
++
++        with args.file.open("rb") as source:
++            response = requests.post(
++                args.url.rstrip("/") + "/v1/ocr",
++                headers={"Authorization": "Bearer " + key},
++                files={"file": (args.file.name, source)},
++                data={"device": args.ocr_only, "page_range": args.pages},
++                timeout=(8, 86400),
++                allow_redirects=False,
++            )
++        if response.status_code != 200:
++            cli.error(f"OCR 请求失败（HTTP {response.status_code}），请检查设备、输入文件和访问权限。")
++        data = response.json()
++        args.output.mkdir(parents=True, exist_ok=True)
++        folder = Path(tempfile.mkdtemp(prefix=args.file.stem[:45] + "-", dir=args.output))
++        (folder / "ocr.json").write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
++        (folder / "text.txt").write_text(data["text"], encoding="utf-8")
++        print(folder.resolve() / "text.txt")
++        print(f'{len(data["pages"])} 页，{data["device"].upper()} OCR 耗时 {data["seconds"]:.2f} 秒')
++        return
+     if args.tier == "standard":
+-        print(
+-            "Standard 优先使用自研 OCR，故障时由已配置的百度 OCR 补页。"
+-            "视觉识别优先本地 VLM，失败时由已配置的 MiMo 补识别。",
+-            flush=True,
+-        )
++        print("Standard 按服务端配置执行 OCR 和视觉识别，启用的在线服务可能接收页图或裁片。", flush=True)
+     started = time.perf_counter()
+     durations = []
+diff --git a/projects/converter_gui/convert.py b/projects/converter_gui/convert.py
+index a3a533f..ff4ac9f 100644
+--- a/projects/converter_gui/convert.py
++++ b/projects/converter_gui/convert.py
+@@ -27,4 +27,7 @@
+     "standard": "Standard · 自研 OCR + 本地视觉优先",
+     "standard_local": "Standard · 自研 OCR + 仅本地视觉",
++    "standard_mineru": "Standard · 本地 OCR + 本地视觉",
++    "ocr_cpu": "纯 OCR · 本地 CPU",
++    "ocr_gpu": "纯 OCR · 本地 GPU",
+     "basic": "MinerU Basic · 本地",
+     "flash": "MinerU Flash · 本地",
+@@ -97,4 +100,17 @@
+
+
++def local_pages(task: Task, status: Callable[[str], None] = lambda _: None) -> Iterator[dict]:
++    """以原始页码返回纯 OCR 结果，不加载布局、视觉模型或远端配置。"""
++    from .local_ocr import recognize
++
++    if task.engine not in ("ocr_cpu", "ocr_gpu"):
++        raise ConversionError("请选择纯 OCR 设备。")
++    if task.pages and task.source.suffix.lower() != ".pdf":
++        raise ConversionError("只有 PDF 可以指定页码。")
++    for page, total, image in _images(task):
++        status(f"本地 OCR · 正在识别第 {page} 页（共 {total} 页）")
++        yield {"page": page, **recognize(image, task.engine[4:])}
++
++
+ def _remote(task: Task, path: Path, status: Callable[[str], None]) -> list[dict]:
+     """按页请求 OCR，记录每页实际使用的服务，不上传 PDF 原文件。"""
+@@ -141,10 +157,16 @@
+         vision = None
+         ocr_pages = []
+-        if task.engine in ("standard", "standard_local", "basic", "flash"):
++        if task.engine in ("standard", "standard_local", "standard_mineru", "basic", "flash"):
+             from mineru.backend.analysis.pdf.standard_ocr import standard_ocr
+             from .vision import LocalFirstVision
+-            from .standard import PaddleText
++            from .standard import LocalText, PaddleText
++
++            if task.engine == "standard_mineru":
++                from mineru.model.runtime.device_state import resolve_runtime_device
+
+-            if task.engine in ("standard", "standard_local"):
++                paddle = LocalText(resolve_runtime_device().device, None)
++                ocr_pages = paddle.pages
++                vision = LocalFirstVision(None, status, on_tokens)
++            elif task.engine in ("standard", "standard_local"):
+                 if task.profile is None:
+                     raise ConversionError("Standard 需要配置自研 Paddle OCR。")
+@@ -170,4 +192,14 @@
+             parsed.save(FileBasedDataWriter(str(directory)))
+             count = len(parsed.pages)
++        elif task.engine in ("ocr_cpu", "ocr_gpu"):
++            parts = []
++            for result in local_pages(task, status):
++                parts.append((result["page"], result.pop("text")))
++                result["lines"] = len(result["lines"])
++                ocr_pages.append(result)
++            count = len(parts)
++            if not any(text.strip() for _, text in parts):
++                raise ConversionError("所选页没有识别出文字。")
++            path.write_text("\n\n".join(f"## 第 {i} 页\n\n{t}" if count > 1 else t for i, t in parts), encoding="utf-8")
+         else:
+             status("正在准备待识别的页面")
+diff --git a/projects/converter_gui/gui.py b/projects/converter_gui/gui.py
+index bac71b6..8cc13f5 100644
+--- a/projects/converter_gui/gui.py
++++ b/projects/converter_gui/gui.py
+@@ -520,4 +520,7 @@
+                 "standard": "自研 OCR 优先，故障时由百度补页。视觉识别优先使用本地 VLM，失败时用已配置的 MiMo 补识别。",
+                 "standard_local": "自研 OCR 优先，故障时由百度补页。本地视觉模型处理表格与公式。",
++                "standard_mineru": "本地 PP-OCRv6 识别正文，本地 VLM 识别表格、公式和未匹配的区域。全程不上传。",
++                "ocr_cpu": "只在本机 CPU 识别文字，不调用视觉模型或在线服务。",
++                "ocr_gpu": "只在本机 GPU 识别文字，需要可用的 GPU 驱动，不上传文档。",
+                 "basic": "保留版式、表格和公式，文件仅在本机处理。",
+                 "flash": "快速提取文字，扫描页使用本地 OCR。",
+@@ -681,5 +684,5 @@
+         else:
+             text = self.result.markdown
+-            if self.source is not None and self.engine.currentData() in ("baidu", "paddle"):
++            if self.source is not None and self.engine.currentData() in ("baidu", "paddle", "ocr_cpu", "ocr_gpu"):
+                 text = text.replace("\n", "  \n")
+             self.preview.render_markdown(text, self.result.document.parent)
+diff --git a/projects/converter_gui/local_ocr.py b/projects/converter_gui/local_ocr.py
+new file mode 100644
+index 0000000..c7f35a5
+--- /dev/null
++++ b/projects/converter_gui/local_ocr.py
+@@ -0,0 +1,98 @@
++"""复用 MinerU 的 PP-OCRv6 检测、识别和模型缓存。显式选卡只影响本次调用。"""
++
++from __future__ import annotations
++
++import sys
++from functools import lru_cache
++from time import perf_counter
++from typing import TYPE_CHECKING, Any
++
++from PIL.Image import Image
++
++from .ocr import ConversionError, line_bounds
++
++if TYPE_CHECKING:
++    from mineru.model.runtime.device_types import RuntimeDevice
++
++
++@lru_cache(maxsize=2)
++def _decision(device: str) -> RuntimeDevice:
++    """显式设备独立于默认 ONNX 进程快照，GPU 不可用时拒绝冒充成功。"""
++    from mineru.model.runtime.device_types import OnnxSelection, RuntimeDevice
++
++    if device == "cpu":
++        return RuntimeDevice(OnnxSelection(reason="configured_cpu"))
++    if device != "gpu":
++        raise ConversionError("OCR 设备仅支持 cpu 或 gpu。")
++    from mineru.model.runtime.onnx_device import inspect_onnx_candidate
++
++    if sys.platform == "linux":
++        from mineru.model.runtime.webgpu import discover_webgpu_devices, select_webgpu_device
++
++        adapter = select_webgpu_device(discover_webgpu_devices())
++        selection = inspect_onnx_candidate("gpu", backend="webgpu", adapter=adapter)
++    elif sys.platform == "win32":
++        from mineru.model.runtime.windows_gpu import discover_gpus, preferred_gpu
++
++        selection = inspect_onnx_candidate("gpu", backend="dml", adapter=preferred_gpu(discover_gpus()))
++    else:
++        raise ConversionError("本平台暂不支持 GPU OCR。")
++    if selection.device != "gpu":
++        raise ConversionError("未检测到可用的 OCR 硬件加速设备，请检查显卡驱动。")
++    return RuntimeDevice(selection)
++
++
++def _reading_order(lines: list[dict[str, Any]]) -> list[dict[str, Any]]:
++    """检测器会把倾斜框放到末尾，输出前按行重排并保留原始四点框。"""
++    from mineru.model.ocr.geometry import merge_spans_to_line
++
++    spans = [{"bbox": line_bounds(line), "line": line} for line in lines]
++    return [
++        span["line"]
++        for row in merge_spans_to_line(spans)
++        for span in sorted(row, key=lambda item: item["bbox"][0])
++    ]
++
++
++def recognize(image: Image | bytes, device: str) -> dict[str, Any]:
++    """仅执行文字检测与识别，返回原图行框、置信度和实际执行设备。"""
++    import numpy as np
++
++    from mineru.model.ocr.image import rgb_to_bgr
++    from mineru.model.runtime.contracts import AtomicModelName
++    from mineru.model.runtime.device_state import model_device_scope
++    from mineru.model.runtime.execution import local_model_stage
++    from mineru.model.runtime.hybrid import AtomModelSingleton, LOCAL_MODEL_OCR_INFERENCE_LOCK
++    from mineru.utils.async_utils import sync_stop_event
++
++    stop = sync_stop_event()
++    if stop.is_set():
++        raise InterruptedError("OCR task canceled")
++    started = perf_counter()
++    data = image if isinstance(image, bytes) else rgb_to_bgr(np.asarray(image.convert("RGB")))
++    try:
++        decision = _decision(device)
++        with model_device_scope(decision), local_model_stage(decision.model_device):
++            model = AtomModelSingleton().get_atom_model(AtomicModelName.OCR, small_backend="onnx", lang="ch")
++            providers = [part.session.get_providers()[0] for part in (model.text_detector, model.text_recognizer)]
++            if device == "gpu" and not all(p in ("WebGpuExecutionProvider", "DmlExecutionProvider") for p in providers):
++                raise ConversionError("OCR 的 GPU 检测或识别会话初始化失败，请检查驱动和显存。")
++            with LOCAL_MODEL_OCR_INFERENCE_LOCK:
++                if stop.is_set():
++                    raise InterruptedError("OCR task canceled")
++                rows = model.ocr(data)[0] or []
++    except (ConversionError, InterruptedError, MemoryError):
++        raise
++    except Exception as exc:
++        # ONNX 插件可能抛出后端专用异常。模型错误不能作为无效上传返回。
++        raise ConversionError(f"本地 {device.upper()} OCR 失败（{type(exc).__name__}），请检查模型和设备。") from None
++    lines = [{"text": text, "box": box, "score": float(score)} for box, (text, score) in rows if text.strip()]
++    lines = _reading_order(lines)
++    return {
++        "provider": "mineru",
++        "device": device,
++        "providers": providers,
++        "lines": lines,
++        "text": "\n".join(line["text"] for line in lines),
++        "ocr_seconds": round(perf_counter() - started, 4),
++    }
+diff --git a/projects/converter_gui/package_config.py b/projects/converter_gui/package_config.py
+index c648368..01bc711 100644
+--- a/projects/converter_gui/package_config.py
++++ b/projects/converter_gui/package_config.py
+@@ -9,7 +9,21 @@
+ from urllib.parse import urlsplit
+
++from pydantic import BaseModel, ConfigDict, Field
++from typing import Literal
++
+ from .ocr import BAIDU, BAIDU_LOCATION, MIMO_ENDPOINT, MIMO_MODEL, OAUTH, PADDLE_PATH, ConversionError, Profile
+
+
++class Inference(BaseModel):
++    """OCR 和 VLM 独立选卡。两个阈值默认为零，关闭主动在线分流。"""
++
++    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
++    ocr_backend: Literal["local", "paddle"] = "paddle"
++    ocr_device: Literal["cpu", "gpu"] = "cpu"
++    vlm_device: Literal["cpu", "gpu", "auto"] = "auto"
++    baidu_min_confidence: float = Field(default=0, ge=0, le=1)
++    online_table_pixels: int = Field(default=0, ge=0)
++
++
+ @dataclass(frozen=True)
+ class ApiConfig:
+@@ -20,4 +34,5 @@
+     key_file: Path
+     profiles: dict[str, Profile] = field(repr=False)
++    inference: Inference = field(default_factory=Inference)
+
+
+@@ -29,4 +44,5 @@
+     config = {
+         "server": {"host": "0.0.0.0", "port": 18000},
++        "inference": Inference().model_dump(),
+         "paddle": {"discovery_url": paddle.endpoint, "token": paddle.key, "upload_path": PADDLE_PATH},
+         "baidu": {
+@@ -52,27 +68,30 @@
+             raise ValueError
+         ipaddress.IPv4Address(host)
+-        paddle, baidu, mimo = config["paddle"], config["baidu"], config.get("mimo")
+-        address = urlsplit(paddle["discovery_url"])
+-        if address.scheme not in ("http", "https") or not address.hostname or address.username is not None:
++        inference = Inference.model_validate(config.get("inference", {}))
++        paddle, baidu, mimo = config.get("paddle"), config.get("baidu"), config.get("mimo")
++        profiles = {}
++        if paddle is not None:
++            address = urlsplit(paddle["discovery_url"])
++            if address.scheme not in ("http", "https") or not address.hostname or address.username is not None:
++                raise ValueError
++            if paddle["upload_path"] != PADDLE_PATH:
++                raise ValueError
++            profiles["paddle"] = Profile(paddle["discovery_url"], paddle["token"])
++        elif inference.ocr_backend == "paddle":
+             raise ValueError
+-        if (paddle["upload_path"], baidu["oauth_url"], baidu["text_url"], baidu["location_url"]) != (
+-            PADDLE_PATH,
+-            OAUTH,
+-            BAIDU,
+-            BAIDU_LOCATION,
+-        ) or (mimo is not None and (mimo["endpoint"], mimo["model"]) != (MIMO_ENDPOINT, MIMO_MODEL)):
+-            raise ConversionError("接口地址或模型与当前版本不匹配，请检查 config/api.json。")
+-        secrets = [paddle["token"], baidu["api_key"], baidu["secret_key"]]
++        if baidu is not None:
++            if (baidu["oauth_url"], baidu["text_url"], baidu["location_url"]) != (OAUTH, BAIDU, BAIDU_LOCATION):
++                raise ValueError
++            profiles["baidu"] = Profile(baidu["text_url"], baidu["api_key"], baidu["secret_key"])
+         if mimo is not None:
+-            secrets.append(mimo["api_key"])
++            if (mimo["endpoint"], mimo["model"]) != (MIMO_ENDPOINT, MIMO_MODEL):
++                raise ValueError
++            profiles["mimo"] = Profile(mimo["endpoint"], mimo["api_key"])
++        secrets = [p.key for p in profiles.values()]
++        if baidu is not None:
++            secrets.append(baidu["secret_key"])
+         if not all(isinstance(value, str) and value.isascii() and value.isprintable() and value.strip() for value in secrets):
+             raise ValueError
+-        profiles = {
+-            "paddle": Profile(paddle["discovery_url"], paddle["token"]),
+-            "baidu": Profile(baidu["text_url"], baidu["api_key"], baidu["secret_key"]),
+-        }
+-        if mimo is not None:
+-            profiles["mimo"] = Profile(mimo["endpoint"], mimo["api_key"])
+     except (OSError, ValueError, TypeError, KeyError, AttributeError):
+-        raise ConversionError("无法加载 config/api.json，请检查监听地址、端口及接口凭据。") from None
+-    return ApiConfig(host, port, path.with_name("converter-api.key"), profiles)
++        raise ConversionError("无法加载 config/api.json，请检查监听地址、推理设备、阈值及接口凭据。") from None
++    return ApiConfig(host, port, path.with_name("converter-api.key"), profiles, inference)
+diff --git a/projects/converter_gui/runtime.py b/projects/converter_gui/runtime.py
+index 9987f7a..b9e19a9 100644
+--- a/projects/converter_gui/runtime.py
++++ b/projects/converter_gui/runtime.py
+@@ -13,8 +13,8 @@
+
+
+-def configure() -> None:
+-    """固定本机推理配置，只有显式选择的 Paddle OCR 接收页图。"""
++def configure(*, ocr_device: str = "cpu", vlm_device: str = "auto") -> None:
++    """进程启动时分别选择 ONNX 和 llama.cpp 设备，不在请求期间修改环境。"""
+     os.environ.update(
+-        MINERU_MODEL_ONNX_DEVICE="cpu",
++        MINERU_MODEL_ONNX_DEVICE=ocr_device,
+         MINERU_MODEL_SMALL_BACKEND="onnx",
+         MINERU_MODEL_SOURCE="local",
+@@ -22,4 +22,6 @@
+         MINERU_LLM_AIDED_FEATURES_CROSS_PAGE_TABLE_CELL_MERGE="false",
+     )
++    if vlm_device != "auto":
++        os.environ["MINERU_LLAMA_CPP_BACKEND"] = "vulkan" if vlm_device == "gpu" else "cpu"
+     os.environ.setdefault("MINERU_PROCESSING_WINDOW_SIZE", "4")
+
+diff --git a/projects/converter_gui/standard.py b/projects/converter_gui/standard.py
+index bcf1895..e0fb5f4 100644
+--- a/projects/converter_gui/standard.py
++++ b/projects/converter_gui/standard.py
+@@ -99,2 +99,62 @@
+         )
+         self.status("Standard · 正在处理版面、表格和公式")
++
++
++class LocalText:
++    """本地 PP-OCRv6 整页识别。仅在配置允许时用百度补低置信度页或失败页。"""
++
++    def __init__(self, device: str, fallback: Profile | None, min_confidence: float = 0) -> None:
++        self.device = device
++        self.backup = PaddleText(fallback) if fallback else None
++        self.min_confidence = min_confidence
++        self.pages: list[dict[str, Any]] = []
++
++    def __call__(self, image: Image, blocks: list[dict[str, Any]]) -> None:
++        from .local_ocr import recognize
++        from .ocr import ConversionError
++
++        started = time.perf_counter()
++        if not blocks:
++            self.pages.append({"provider": "skipped", "ocr_seconds": 0, "text_blocks": 0})
++            return
++        try:
++            result = recognize(image, self.device)
++        except ConversionError:
++            if not self.backup:
++                raise
++            self.backup(image, blocks)
++            self.pages.append({**self.backup.pages[-1], "reason": "local_error"})
++            return
++
++        lines = result["lines"]
++        matched = fill_text(blocks, lines, *image.size)
++        score = sum(line["score"] for line in lines) / len(lines) if lines else 0
++        stats = {
++            "provider": "mineru",
++            "device": self.device,
++            "lines": len(lines),
++            "matched_blocks": matched,
++            "text_blocks": len(blocks),
++            "mean_confidence": round(score, 4),
++            "local_seconds": result["ocr_seconds"],
++        }
++        if self.backup and self.min_confidence and (not matched or score < self.min_confidence):
++            # 补页在副本上匹配。百度没有对应文字时保留本地结果，空块继续交给视觉模型。
++            candidates = [dict(block, content="") for block in blocks]
++            try:
++                self.backup(image, candidates)
++            except ConversionError:
++                if not matched:
++                    raise
++                stats["supplement"] = "baidu_failed"
++            else:
++                changes = 0
++                for block, candidate in zip(blocks, candidates, strict=True):
++                    if candidate.get("content"):
++                        block["content"] = candidate["content"]
++                        changes += 1
++                stats["baidu_blocks"] = changes
++                if changes:
++                    stats["provider"] = "baidu"
++        stats["ocr_seconds"] = round(time.perf_counter() - started, 4)
++        self.pages.append(stats)
+diff --git a/projects/converter_gui/test_local_ocr.py b/projects/converter_gui/test_local_ocr.py
+new file mode 100644
+index 0000000..0a6562c
+--- /dev/null
++++ b/projects/converter_gui/test_local_ocr.py
+@@ -0,0 +1,138 @@
++"""本地 OCR 选卡、鉴权、分流和在线补识别边界。"""
++
++from io import BytesIO
++import json
++from pathlib import Path
++from unittest.mock import Mock, patch
++
++import pytest
++from fastapi.testclient import TestClient
++from PIL import Image
++
++from . import api, local_ocr
++from .convert import Task, convert
++from .ocr import BAIDU, MIMO_ENDPOINT, ConversionError, Profile
++from .package_config import read_config
++from .standard import LocalText
++from .vision import LocalFirstVision
++
++
++def _page(score: float = 0.95) -> dict:
++    return {
++        "lines": [{"text": "Local", "box": [[10, 10], [120, 40]], "score": score}],
++        "provider": "mineru",
++        "text": "Local",
++        "ocr_seconds": 0.1,
++    }
++
++
++def _config(tmp_path: Path, **options: object) -> Path:
++    path = tmp_path / "api.json"
++    value = {"server": {"host": "127.0.0.1", "port": 18001}, "inference": {"ocr_backend": "local", **options}}
++    path.write_text(json.dumps(value))
++    return path
++
++
++def test_local_config_and_devices(tmp_path: Path) -> None:
++    cfg = read_config(_config(tmp_path, vlm_device="gpu"))
++    assert cfg.profiles == {} and cfg.inference.ocr_device == "cpu"
++    with patch.dict("os.environ"):
++        import os
++
++        api.configure(ocr_device="cpu", vlm_device="gpu")
++        assert os.environ["MINERU_MODEL_ONNX_DEVICE"] == "cpu"
++        assert os.environ["MINERU_LLAMA_CPP_BACKEND"] == "vulkan"
++    for options in ({"ocr_device": "cuda"}, {"vlm_device": None}, {"baidu_min_confidence": 1.2}, {"online_table_pixels": -1}):
++        with pytest.raises(ConversionError):
++            read_config(_config(tmp_path, **options))
++
++
++def test_ocr_endpoint_private_local_only(tmp_path: Path) -> None:
++    cfg = read_config(_config(tmp_path))
++    image = BytesIO()
++    Image.new("RGB", (140, 60)).save(image, "PNG")
++    files = {"file": ("page.png", image.getvalue(), "image/png")}
++    with patch.object(api, "configure"), patch.object(api, "allowed_client", return_value=True):
++        app = api.build_app(cfg)
++        with TestClient(app) as client, patch.object(local_ocr, "recognize", return_value=_page()) as rec:
++            assert client.post("/v1/ocr", files=files).status_code == 401
++            rec.assert_not_called()
++            client.headers.update({"Authorization": "Bearer " + cfg.key_file.read_text().strip()})
++            assert client.post("/v1/ocr", files=files, data={"device": "auto"}).status_code == 400
++            assert client.post("/v1/ocr", files=files, data={"page_range": "2"}).status_code == 400
++            assert client.post("/v1/ocr", files={"file": ("invalid.pdf", b"broken")}).status_code == 400
++            rec.assert_not_called()
++            with patch("requests.request") as ocr, patch("requests.post") as online:
++                for d in ("gpu", "cpu"):
++                    result = client.post("/v1/ocr", files=files, data={"device": d})
++                    assert result.status_code == 200 and result.json()["text"] == "Local"
++                    assert result.json()["pages"][0]["page"] == 1 and rec.call_args.args[1] == d
++                rec.side_effect = ConversionError("GPU 不可用")
++                assert client.post("/v1/ocr", files=files, data={"device": "gpu"}).status_code == 503
++                ocr.assert_not_called()
++                online.assert_not_called()
++
++
++def test_pure_ocr_desktop(tmp_path: Path) -> None:
++    path = tmp_path / "sample.png"
++    Image.new("RGB", (140, 60)).save(path)
++    with patch.object(local_ocr, "recognize", return_value=_page()) as rec:
++        result = convert(Task(path, tmp_path, "ocr_cpu"))
++        assert result.markdown == "Local" and rec.call_args.args[1] == "cpu"
++        assert "Local" not in result.document.with_name("timing.json").read_text()
++
++
++def test_local_cpu_no_silent_gpu_fallback() -> None:
++    model = Mock()
++    model.text_detector.session.get_providers.return_value = ["CPUExecutionProvider"]
++    model.text_recognizer.session.get_providers.return_value = ["CPUExecutionProvider"]
++    with (
++        patch.object(local_ocr, "_decision", return_value=local_ocr._decision("cpu")),
++        patch("mineru.model.runtime.hybrid.AtomModelSingleton.get_atom_model", return_value=model),
++        pytest.raises(ConversionError, match="GPU"),
++    ):
++        local_ocr.recognize(b"test", "gpu")
++    model.ocr.assert_not_called()
++
++
++@pytest.mark.parametrize("confidence,called", [(0.99, False), (0.62, True)])
++def test_baidu_only_for_weak_text(confidence: float, called: bool) -> None:
++    provider = LocalText("cpu", Profile(BAIDU, "test"), 0.80)
++    blocks = [{"type": "text", "bbox": [0, 0, 1, 1]}]
++    with (
++        patch.object(local_ocr, "recognize", return_value=_page(confidence)),
++        patch.object(type(provider.backup), "__call__") as online,
++    ):
++        provider(Image.new("RGB", (140, 60)), blocks)
++        assert online.called == called
++        assert blocks[0]["content"] == "Local"
++
++
++def test_complex_tables_preserve_order_and_retry_locally() -> None:
++    vision = LocalFirstVision(Profile(MIMO_ENDPOINT, "test"), online_table_pixels=10000)
++    text = {"type": "equation", "bbox": [0, 0, 1, 0.1], "content": "a+b"}
++    table = {"type": "table", "bbox": [0, 0.2, 1, 0.8], "content": "<table><tr><td>1</td></tr></table>"}
++    image = Image.new("RGB", (200, 200))
++    with patch("mineru.model.vlm.client.get_vlm_predictor") as get, patch.object(type(vision.online), "__call__") as online:
++        predictor = Mock()
++        get.return_value = (predictor, "llama-cpp-engine")
++        predictor.batch_extract_with_layout.return_value = [[text]]
++        online.return_value = [[table]]
++        assert vision([image], [[table, text]], False) == [[table, text]]
++        assert online.call_args.args[1] == [[table]]
++        assert predictor.batch_extract_with_layout.call_args.kwargs["blocks_list"] == [[text]]
++        online.side_effect = ConversionError("429")
++        predictor.batch_extract_with_layout.return_value = [[table, text]]
++        assert vision([image], [[table, text]], False) == [[table, text]]
++        assert predictor.batch_extract_with_layout.call_args.kwargs["blocks_list"] == [[table, text]]
++
++
++def test_angled_ocr_box_returns_to_its_row() -> None:
++    """略有倾斜的列标题仍属于首行，不能被检测器追加到页尾。"""
++    lines = [
++        {"text": "Name", "box": [[239, 565], [389, 629]]},
++        {"text": "Code", "box": [[1102, 563], [1237, 629]]},
++        {"text": "Apple", "box": [[239, 731], [389, 806]]},
++        {"text": "Qty", "box": [[673, 549], [758, 650]]},
++    ]
++    assert [line["text"] for line in local_ocr._reading_order(lines)] == ["Name", "Qty", "Code", "Apple"]
+diff --git a/projects/converter_gui/vision.py b/projects/converter_gui/vision.py
+index 9aa263a..029ac31 100644
+--- a/projects/converter_gui/vision.py
++++ b/projects/converter_gui/vision.py
+@@ -40,9 +40,19 @@
+         status: Callable[[str], None] = lambda _: None,
+         on_tokens: Callable[[int | None], None] = lambda _: None,
++        *,
++        online_table_pixels: int = 0,
+     ) -> None:
+         self.online = MiMoVision(profile, status, on_tokens) if profile else None
++        self.online_table_pixels = online_table_pixels
+         self.status = status
+         self.batches: list[dict[str, Any]] = []
+
++    def _large_table(self, image: Image, block: dict[str, Any]) -> bool:
++        """使用原页像素面积分流大表格，零阈值保留本地优先。"""
++        if not self.online or not self.online_table_pixels or block["type"] != "table":
++            return False
++        x0, y0, x1, y1 = block["bbox"]
++        return (x1 - x0) * image.width * (y1 - y0) * image.height >= self.online_table_pixels
++
+     @property
+     def total_tokens(self) -> int | None:
+@@ -61,11 +71,34 @@
+         first_batch = len(self.online.batches) if self.online else 0
+         pages = []
++        local_seconds = 0.0
++        routed = 0
+         predictor = None
+-        for image, blocks in zip(images, blocks_list, strict=True):
++        for image, original in zip(images, blocks_list, strict=True):
+             if stop.is_set():
+                 raise InterruptedError("VLM task canceled")
++            page_result = list(original)
++            # 表内图片会在整页后处理时吸收，不能拆散它与表格的对应关系。
++            large = []
++            if self.online_table_pixels and not any(b["type"] == "image" for b in original):
++                large = [i for i, block in enumerate(original) if self._large_table(image, block)]
++            if large and self.online:
++                try:
++                    tables = self.online([image], [[original[i] for i in large]], image_analysis)[0]
++                    for i, table in zip(large, tables, strict=True):
++                        page_result[i] = table
++                    routed += len(large)
++                except ConversionError:
++                    # 已耗尽在线重试时，这份文档余下大表按本地路径处理。
++                    self.online_table_pixels = 0
++                    large = []
++                    logging.getLogger(__name__).warning("在线表格处理失败，回到本地 VLM。")
++                if stop.is_set():
++                    raise InterruptedError("VLM task canceled")
++            local_indices = [i for i in range(len(original)) if i not in large]
++            blocks = [original[i] for i in local_indices]
+             if not blocks:
+-                pages.append([])
++                pages.append(page_result)
+                 continue
++            local_start = monotonic()
+             try:
+                 if predictor is None:
+@@ -85,4 +118,5 @@
+                 if stop.is_set():
+                     raise InterruptedError("VLM task canceled") from None
++                local_seconds += monotonic() - local_start
+                 if self.online is None:
+                     raise ConversionError("本地 VLM 载入或推理失败，且未配置在线视觉模型。") from None
+@@ -92,4 +126,5 @@
+                 page = self.online([image], [blocks], image_analysis)[0]
+             else:
++                local_seconds += monotonic() - local_start
+                 failed = [i for i, block in enumerate(page) if _needs_repair(block)]
+                 if failed:
+@@ -101,4 +136,8 @@
+                     for index, replacement in zip(failed, repairs, strict=True):
+                         page[index] = replacement
++            if large:
++                for index, block in zip(local_indices, page, strict=True):
++                    page_result[index] = block
++                page = page_result
+             pages.append(page)
+         batches = self.online.batches[first_batch:] if self.online else []
+@@ -110,4 +149,6 @@
+                 "pages": len(pages),
+                 "regions": sum(map(len, blocks_list)),
++                "local_seconds": round(local_seconds, 4),
++                "large_tables_online": routed,
+                 "online_regions": sum(batch["regions"] for batch in batches),
+                 "total_tokens": None if None in tokens else sum(tokens),
+diff --git a/scripts/package_converter_api.py b/scripts/package_converter_api.py
+index 444c381..79ac89b 100644
+--- a/scripts/package_converter_api.py
++++ b/scripts/package_converter_api.py
+@@ -83,5 +83,17 @@
+     _dependencies(site)
+     shutil.copytree(ROOT / "mineru", site / "mineru", ignore=SKIP)
+-    modules = ("__init__", "api", "convert", "mimo", "ocr", "ocr_fallback", "package_config", "runtime", "standard", "vision")
++    modules = (
++        "__init__",
++        "api",
++        "convert",
++        "local_ocr",
++        "mimo",
++        "ocr",
++        "ocr_fallback",
++        "package_config",
++        "runtime",
++        "standard",
++        "vision",
++    )
+     for module in modules:
+         _copy(PACKAGE / f"{module}.py", site / "projects/converter_gui" / f"{module}.py")

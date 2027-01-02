@@ -16,7 +16,13 @@ if [ ! -f projects/converter_gui/ocr.py ] || [ ! -f mineru/backend/analysis/pdf/
 fi
 # 只有已知的原版安装器可以被新版替换，保留用户改动。
 upgrade_installer=no
+upgrade_launcher=no
 for name in install-api.sh run-api.sh check-ocr.py; do
+    if [ "$name" = run-api.sh ] && [ -f "$name" ] && [ ! -L "$name" ] &&
+       [ "$(git hash-object "$name")" = dcba57e07e77e48e33062ef840a5038ddcfc3912 ]; then
+        upgrade_launcher=yes
+        continue
+    fi
     if [ "$name" = install-api.sh ] && [ -f "$name" ] && [ ! -L "$name" ] &&
        [ "$(git hash-object "$name")" = 4a1624c1c9abd892f90dd3118212b0fbb910a81b ]; then
         upgrade_installer=yes
@@ -28,19 +34,30 @@ for name in install-api.sh run-api.sh check-ocr.py; do
     fi
 done
 
-# 两个补丁修改不同文件，先检查全部增量，避免冲突导致只更新一半。
+# 设备补丁基于本地视觉补丁，已安装新版时旧补丁的上下文可能已改变。
 set --
-for delta in "$here/ocr-retry.patch" "$here/local-vision.patch"; do
-    if ! git apply --reverse --check "$delta" 2>/dev/null; then
-        set -- "$@" "$delta"
+if ! git apply --reverse --check "$here/ocr-retry.patch" 2>/dev/null; then
+    set -- "$@" "$here/ocr-retry.patch"
+fi
+if ! git apply --reverse --check "$here/device-split.patch" 2>/dev/null; then
+    if ! git apply --reverse --check "$here/local-vision.patch" 2>/dev/null; then
+        set -- "$@" "$here/local-vision.patch"
     fi
-done
+    set -- "$@" "$here/device-split.patch"
+fi
 if [ "$#" -gt 0 ]; then
-    git apply --check "$@"
-    git apply "$@"
-    echo '已应用缺少的 OCR 或本地视觉增量。'
+    # 将连续修改同一源文件的补丁放进一次 git apply，一起检查、一起写入。
+    series=$(mktemp)
+    trap 'rm -f -- "$series"' EXIT
+    cat "$@" > "$series"
+    git apply --check "$series"
+    git apply "$series"
+    echo '已应用 OCR、视觉识别或设备选择增量。'
 else
-    echo '已包含 OCR 限速和本地视觉优先修复。'
+    echo '已包含纯 OCR、在线补识别和独立选卡支持。'
+fi
+if [ "$upgrade_launcher" = yes ]; then
+    install -m 755 "$here/run-api.sh" run-api.sh
 fi
 if [ "$upgrade_installer" = yes ]; then
     install -m 755 "$here/install-api.sh" install-api.sh

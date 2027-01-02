@@ -2,6 +2,14 @@
 set -eu
 umask 077
 cd "$(dirname "$0")"
+# 仅当部署目录备有与当前内核精确匹配的用户态库时，为本进程启用。
+if [ -r /sys/module/nvidia/version ]; then
+    compat="$PWD/config/gpu-compat/$(cat /sys/module/nvidia/version)"
+    if [ -f "$compat/libGLX_nvidia.so.0" ] && [ -f /usr/share/vulkan/icd.d/nvidia_icd.json ]; then
+        export LD_LIBRARY_PATH="$compat${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+        export VK_DRIVER_FILES=/usr/share/vulkan/icd.d/nvidia_icd.json
+    fi
+fi
 if [ -x runtime/bin/python3 ]; then
     unset MINERU_CONFIG
     export MINERU_HOME="$PWD/data"
